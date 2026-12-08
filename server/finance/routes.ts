@@ -544,6 +544,7 @@ async function storedClient(
   }
   return (createClient ?? ((value: string) => new WafeqClient(value)))(key);
 }
+const OPERATION_LEASE_MS = 5 * 60_000;
 async function reserveOperation(
   db: AsyncDb,
   ownerId: string,
@@ -561,7 +562,9 @@ async function reserveOperation(
     )[0];
     if (found?.state === 'complete') return found;
     const at = now(),
-      leaseUntil = new Date(Date.now() + 60_000).toISOString();
+      // Covers a whole bounded sync: lookup, create, recovery lookup and report at their
+      // client timeouts (20 + 60 + 20 + 60 s), with room to spare.
+      leaseUntil = new Date(Date.now() + OPERATION_LEASE_MS).toISOString();
     if (found?.state === 'in_flight' && found.lease_until && found.lease_until > at)
       throw fault(409, 'WAFEQ_SYNC_IN_PROGRESS', 'توجد مزامنة جارية لهذا السجل؛ انتظر اكتمالها.');
     if (guard) await guard(tx);
@@ -833,18 +836,20 @@ async function sentTwinInvoice(
   customerId: string,
   invoice: FinanceInvoice,
 ): Promise<{ id: string; number: string } | null> {
-  const rows = await db.read<{ id: string }>(
-    'SELECT i.id FROM finance_invoices i JOIN finance_quotes q ON q.owner_id=i.owner_id AND q.id=i.quote_id WHERE i.owner_id=? AND q.customer_id=? AND i.id<>?',
+  const rows = await db.read<{ id: string; reserved: string | null }>(
+    "SELECT i.id, o.id AS reserved FROM finance_invoices i JOIN finance_quotes q ON q.owner_id=i.owner_id AND q.id=i.quote_id LEFT JOIN finance_provider_operations o ON o.owner_id=i.owner_id AND o.resource_type='invoice' AND o.resource_id=i.id WHERE i.owner_id=? AND q.customer_id=? AND i.id<>?",
     [ownerId, customerId, invoice.id],
   );
   for (const row of rows) {
     const other = await readInvoice(db, ownerId, row.id);
-    if (other.status === 'draft' || other.status === 'cancelled' || other.status === 'rejected')
-      continue;
+    // A reserved send counts even while its snapshot still says draft.
+    if (other.status === 'cancelled' || other.status === 'rejected') continue;
+    if (other.status === 'draft' && !row.reserved) continue;
     if (other.totalHalalas === invoice.totalHalalas) return { id: other.id, number: other.number };
   }
   return null;
 }
+const DUPLICATE_BLOCKED = Symbol('duplicate invoice send blocked');
 const invoiceCancelled = () =>
   fault(409, 'INVOICE_CANCELLED', 'الفاتورة ملغاة ولا يمكن إصدارها أو إرسالها.');
 function sendErr(res: Response, error: unknown) {
@@ -2178,23 +2183,30 @@ export function registerFinance(
     // Wafeq, is the usual sign of a re-issued document (2026-12-08: HR-INV-000007 repeated
     // HR-INV-000006 after a timeout). Until Wafeq has confirmed this invoice (first send, or a
     // retry after an uncertain create), sending stops until the finance owner confirms it.
-    if (!invoice.wafeqId) {
-      const twin = await sentTwinInvoice(db, actor.id, quoteSnapshot.customerId, invoice);
-      if (twin && body.confirmDuplicateOf !== twin.number) {
-        res.status(409).json({
-          error: {
-            code: 'POSSIBLE_DUPLICATE_INVOICE',
-            message: `أُرسلت إلى وافق الفاتورة ${twin.number} للعميل نفسه وبالمبلغ نفسه. إن كانت هذه فاتورة مستقلة فأكّد الإرسال، وإلا فأكمل ${twin.number} ولا ترسل هذه.`,
-          },
-          duplicateOf: twin,
-        });
-        return;
-      }
-    }
+    // The check runs inside the reservation transaction (serialized on both backends), so two
+    // concurrent sends of twin drafts cannot both pass it.
     const client = await storedClient(db, actor.id, clientFactory);
+    let twin: { id: string; number: string } | null = null;
     const operation = await reserveOperation(db, actor.id, 'invoice', id, async (tx) => {
       if ((await readInvoice(tx, actor.id, id)).status === 'cancelled') throw invoiceCancelled();
+      if (invoice.wafeqId) return;
+      twin = await sentTwinInvoice(tx, actor.id, quoteSnapshot.customerId, invoice);
+      if (twin && body.confirmDuplicateOf !== twin.number) throw DUPLICATE_BLOCKED;
+    }).catch((error: unknown) => {
+      if (error === DUPLICATE_BLOCKED) return null;
+      throw error;
     });
+    if (!operation) {
+      const found = twin as { id: string; number: string } | null;
+      res.status(409).json({
+        error: {
+          code: 'POSSIBLE_DUPLICATE_INVOICE',
+          message: `أُرسلت إلى وافق الفاتورة ${found?.number} للعميل نفسه وبالمبلغ نفسه. إن كانت هذه فاتورة مستقلة فأكّد الإرسال، وإلا فأكمل ${found?.number} ولا ترسل هذه.`,
+        },
+        duplicateOf: found,
+      });
+      return;
+    }
     let current = await updateInvoiceSnapshot(db, actor, invoice, {
       status: 'syncing',
       zatcaStatus: 'pending',

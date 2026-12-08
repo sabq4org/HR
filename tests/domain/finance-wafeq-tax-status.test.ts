@@ -566,3 +566,25 @@ test('a second invoice for the same customer and total is not sent until the own
     await h.close();
   }
 });
+
+test('a twin whose send is reserved still counts while its snapshot says draft', async () => {
+  const h = await harness();
+  try {
+    const first = await h.issueInvoice();
+    const at = new Date().toISOString();
+    await h.db.execute(
+      "INSERT INTO finance_provider_operations(id,owner_id,resource_type,resource_id,idempotency_key,report_idempotency_key,state,lease_until,created_at,updated_at) VALUES(?,?,'invoice',?,?,?,'in_flight',?,?,?)",
+      [randomUUID(), 'finance-owner', first.id, randomUUID(), randomUUID(), at, at, at],
+    );
+    const second = await h.issueInvoice();
+    const blocked = await h.sync(second);
+    assert.equal(blocked.status, 409);
+    assert.equal(
+      (blocked.body as unknown as { error: { code: string } }).error.code,
+      'POSSIBLE_DUPLICATE_INVOICE',
+    );
+    assert.equal(await h.operationState(second.id), undefined);
+  } finally {
+    await h.close();
+  }
+});
