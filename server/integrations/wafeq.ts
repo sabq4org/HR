@@ -2,6 +2,12 @@ import type { FinanceCustomerInput, FinanceInvoice } from '../../shared/finance.
 
 const BASE_URL = 'https://api.wafeq.com/v1/';
 const REQUEST_TIMEOUT_MS = 12_000;
+/**
+ * The report action submits the document to the tax authority before it answers. On 2026-12-08
+ * Wafeq held HR-INV-000006's report open for longer than the 12 s default on every attempt, so
+ * the app only ever saw `timeout`. This step gets its own, longer budget; reads keep 12 s.
+ */
+const REPORT_TIMEOUT_MS = 45_000;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
 
@@ -72,15 +78,33 @@ export interface WafeqClientLike {
   getInvoicePdf(id: string): Promise<Buffer>;
 }
 
+/**
+ * What a Wafeq 400 says about a document that already exists under the same document number:
+ * `{"errors":[{"code":"duplicate","attr":"document.document_number","detail":"…«<uuid>»… «<status>»"}]}`.
+ * Only the id and status word are kept; the rest of the body is never surfaced.
+ */
+export interface WafeqExistingDocument {
+  /** Id of the e-invoicing document (a different object from the accounting invoice id). */
+  id: string | null;
+  /** Status word Wafeq printed for that document, e.g. `خطأ` or `ERROR`. */
+  status: string | null;
+}
+
 export class WafeqApiError extends Error {
   readonly status: number | null;
   readonly code: string;
+  readonly existingDocument: WafeqExistingDocument | null;
 
-  constructor(code: string, status: number | null = null) {
+  constructor(
+    code: string,
+    status: number | null = null,
+    existingDocument: WafeqExistingDocument | null = null,
+  ) {
     super(`Wafeq request failed (${code}${status === null ? '' : `, HTTP ${status}`})`);
     this.name = 'WafeqApiError';
     this.status = status;
     this.code = code;
+    this.existingDocument = existingDocument;
   }
 }
 
@@ -414,6 +438,7 @@ export class WafeqClient implements WafeqClientLike {
         `invoices/${pathPart(id, 'invoice_id')}/tax-authority/report/`,
         undefined,
         idempotencyKey,
+        REPORT_TIMEOUT_MS,
       );
       const object = isObject(value) ? value : {};
       return responseInvoice({ id, ...object }, true);
@@ -478,6 +503,7 @@ export class WafeqClient implements WafeqClientLike {
     path: string,
     body?: unknown,
     idempotencyKey?: string,
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
     const response = await this.request(
       method,
@@ -486,6 +512,7 @@ export class WafeqClient implements WafeqClientLike {
       idempotencyKey,
       'application/json',
       MAX_JSON_BYTES,
+      timeoutMs,
     );
     const text = await response.text();
     try {
@@ -502,9 +529,10 @@ export class WafeqClient implements WafeqClientLike {
     idempotencyKey?: string,
     accept = 'application/json',
     maxBytes = MAX_JSON_BYTES,
+    timeoutMs = REQUEST_TIMEOUT_MS,
   ): Promise<Response> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await this.fetchImpl(`${BASE_URL}${path}`, {
         method,
@@ -520,8 +548,8 @@ export class WafeqClient implements WafeqClientLike {
       });
       if (!response.ok) {
         const bytes = await this.readBounded(response, Math.min(maxBytes, 16_384));
-        const code = this.errorCode(bytes, response.status);
-        throw new WafeqApiError(code, response.status);
+        const failure = this.errorCode(bytes, response.status);
+        throw new WafeqApiError(failure.code, response.status, failure.existingDocument);
       }
       const declaredSize = Number(response.headers.get('content-length'));
       if (Number.isFinite(declaredSize) && declaredSize > maxBytes)
@@ -570,13 +598,40 @@ export class WafeqClient implements WafeqClientLike {
     return bytes;
   }
 
-  private errorCode(bytes: Uint8Array, status: number): string {
+  private errorCode(
+    bytes: Uint8Array,
+    status: number,
+  ): { code: string; existingDocument: WafeqExistingDocument | null } {
     try {
       const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      // Wafeq's e-invoicing engine answers {"errors":[{code,detail,attr}]}. A duplicate document
+      // number means the document already exists there: that is the state to reconcile, not a
+      // rejection of this request.
+      const listed =
+        isObject(value) && Array.isArray(value.errors) && isObject(value.errors[0])
+          ? value.errors[0]
+          : null;
+      if (
+        listed &&
+        string(listed.code) === 'duplicate' &&
+        typeof listed.attr === 'string' &&
+        /(^|\.)document_number$/.test(listed.attr)
+      ) {
+        const detail = typeof listed.detail === 'string' ? listed.detail : '';
+        const id =
+          detail.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] ??
+          null;
+        const word = detail.match(/(?:الحالة|status)\s*[«"“]([^»"”]{1,30})[»"”]/i)?.[1]?.trim();
+        return {
+          code: 'duplicate_document_number',
+          existingDocument: { id: id?.toLowerCase() ?? null, status: word || null },
+        };
+      }
       const nestedCode =
         isObject(value) && isObject(value.error) ? string(value.error.code) : undefined;
       const code = nestedCode ?? (isObject(value) ? string(value.code) : undefined);
-      if (code && /^[a-z][a-z0-9_]{0,63}$/i.test(code) && !code.includes(this.apiKey)) return code;
+      if (code && /^[a-z][a-z0-9_]{0,63}$/i.test(code) && !code.includes(this.apiKey))
+        return { code, existingDocument: null };
       // Field validation errors name the rejected fields ({"email": ["Enter a valid email
       // address."]}). Only the field name is kept, never the message or the submitted value.
       if (!code && (status === 400 || status === 422) && isObject(value)) {
@@ -584,11 +639,14 @@ export class WafeqClient implements WafeqClientLike {
           (key) => /^[a-z][a-z0-9_]{0,40}$/.test(key) && Array.isArray(value[key]),
         );
         if (fieldName)
-          return fieldName === 'non_field_errors' ? 'invalid_request' : `invalid_${fieldName}`;
+          return {
+            code: fieldName === 'non_field_errors' ? 'invalid_request' : `invalid_${fieldName}`,
+            existingDocument: null,
+          };
       }
     } catch {
       /* response bodies are intentionally never surfaced */
     }
-    return status === 429 ? 'rate_limited' : 'http_error';
+    return { code: status === 429 ? 'rate_limited' : 'http_error', existingDocument: null };
   }
 }

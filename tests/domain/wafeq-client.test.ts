@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import { readFileSync } from 'node:fs';
 import type { FinanceCustomerInput, FinanceInvoice } from '../../shared/finance.js';
 import { WafeqApiError, WafeqClient } from '../../server/integrations/wafeq.js';
@@ -582,4 +582,63 @@ test('contact payload omits empty optional fields and names the field Wafeq reje
     () => general.createCustomer(customer, 'hr-customer-10', uuid),
     (error: unknown) => error instanceof WafeqApiError && error.code === 'invalid_request',
   );
+});
+
+test('a duplicate document number is recognised and keeps only the existing document id and status', async () => {
+  const client = new WafeqClient(apiKey, async () =>
+    json(
+      {
+        type: 'client_error',
+        errors: [
+          {
+            code: 'duplicate',
+            attr: 'document.document_number',
+            detail:
+              'المستند «HR-INV-000006» موجود مسبقًا: المعرّف «204F5C56-f9ec-444b-a364-d6515543cc65»، الحالة «خطأ»',
+          },
+        ],
+      },
+      400,
+    ),
+  );
+  await assert.rejects(
+    () => client.reportInvoice('inv-1', uuid),
+    (error: unknown) => {
+      assert.ok(error instanceof WafeqApiError);
+      assert.equal(error.code, 'duplicate_document_number');
+      assert.equal(error.status, 400);
+      assert.deepEqual(error.existingDocument, {
+        id: '204f5c56-f9ec-444b-a364-d6515543cc65',
+        status: 'خطأ',
+      });
+      assert.equal(error.message.includes('HR-INV-000006'), false);
+      return true;
+    },
+  );
+});
+
+test('the report step waits longer than ordinary requests before it times out', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let signal: AbortSignal | undefined;
+    const client = new WafeqClient(
+      apiKey,
+      async (_input, init = {}) =>
+        new Promise((_resolve, reject) => {
+          signal = init.signal ?? undefined;
+          signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    );
+    const pending = client.reportInvoice('inv-1', uuid).then(
+      () => 'resolved',
+      (error: unknown) => (error instanceof WafeqApiError ? error.code : 'other'),
+    );
+    mock.timers.tick(13_000);
+    assert.equal(signal?.aborted, false, 'a report is not cut at the 12 s read timeout');
+    mock.timers.tick(40_000);
+    assert.equal(signal?.aborted, true);
+    assert.equal(await pending, 'timeout');
+  } finally {
+    mock.timers.reset();
+  }
 });
