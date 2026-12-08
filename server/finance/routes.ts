@@ -38,6 +38,7 @@ import type { RequireActor } from '../administration/common.js';
 import { fault } from '../administration/validation.js';
 import {
   WafeqApiError,
+  taxAuthorityVerdict,
   WafeqClient,
   type WafeqClientLike as WafeqProvider,
   type WafeqContact,
@@ -591,6 +592,11 @@ async function reserveOperation(
 }
 function providerFailure(error: unknown) {
   const safeCode = error instanceof WafeqApiError ? error.code : 'provider_unavailable';
+  if (safeCode === 'duplicate_document_number')
+    return {
+      syncMessage:
+        'مستند الفاتورة موجود مسبقًا في منصة الفوترة لدى وافق؛ لم يُنشأ مستند جديد. راجع حالته في وافق.',
+    };
   return { syncMessage: `تعذر إكمال المزامنة (${safeCode}).` };
 }
 async function setCustomerSync(
@@ -2204,12 +2210,57 @@ export function registerFinance(
       { number: created.number ?? current.number },
       created.id,
     );
-    let reported;
+    let reported: WafeqInvoiceResult;
     try {
       reported = await client.reportInvoice(created.id, operation.report_idempotency_key);
     } catch (error) {
-      await failSync(error, current);
-      return;
+      // Wafeq already holds an e-invoicing document under this invoice number (an earlier report
+      // reached it although its reply never arrived). Never report again: link to that document
+      // and use the status Wafeq printed for it. Only a recognised tax verdict moves the invoice;
+      // anything else (e.g. «خطأ») leaves it reconciliation_required with a precise message.
+      if (error instanceof WafeqApiError && error.code === 'duplicate_document_number') {
+        const existing = error.existingDocument;
+        const word = existing?.status?.trim().toUpperCase() ?? '';
+        const verdict = /^[A-Z][A-Z_]{0,39}$/.test(word) ? taxAuthorityVerdict(word) : 'unknown';
+        if (verdict === 'unknown') {
+          const safe = providerFailure(error);
+          const updated = await updateInvoiceSnapshot(db, actor, current, {
+            status: 'reconciliation_required',
+            zatcaStatus: 'unknown',
+            canDownload: false,
+            qrCode: null,
+            canDownloadXml: false,
+            syncMessage: safe.syncMessage,
+          });
+          await db.execute(
+            "UPDATE finance_provider_operations SET state='reconciliation_required',lease_until=NULL,updated_at=? WHERE owner_id=? AND id=?",
+            [now(), actor.id, operation.id],
+          );
+          res.status(409).json({
+            error: {
+              code: 'WAFEQ_EINVOICE_DOCUMENT_EXISTS',
+              message:
+                'مستند الفاتورة موجود مسبقًا في منصة الفوترة لدى وافق ولم يُعتمد؛ لم يُرسل أي تبليغ جديد. راجع حالة المستند وسبب الخطأ في وافق.',
+            },
+            document: {
+              id: existing?.id ?? null,
+              status: existing?.status ?? null,
+              wafeqInvoiceId: created.id,
+            },
+            invoice: updated,
+          });
+          return;
+        }
+        reported = {
+          id: created.id,
+          status: verdict,
+          taxAuthorityStatus: word,
+          qrCode: null,
+        };
+      } else {
+        await failSync(error, current);
+        return;
+      }
     }
     const mapped = mappedInvoiceStatus(reported.status);
     const updated = await updateInvoiceSnapshot(
