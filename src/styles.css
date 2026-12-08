@@ -2195,7 +2195,8 @@
     background: #fafbfd;
   }
   .calendar-day.other-month {
-    color: #aebac6;
+    /* Muted but WCAG AA (4.6:1 on hover): #aebac6 failed at 1.9:1 once a month began midweek. */
+    color: #66717d;
   }
   .calendar-day.other-month .day-events {
     opacity: 0.5;
