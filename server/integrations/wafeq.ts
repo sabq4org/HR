@@ -1,7 +1,13 @@
 import type { FinanceCustomerInput, FinanceInvoice } from '../../shared/finance.js';
 
 const BASE_URL = 'https://api.wafeq.com/v1/';
-const REQUEST_TIMEOUT_MS = 12_000;
+/**
+ * Reads stay short. A create or a tax authority report waits longer: on 2026-12-08 Wafeq took
+ * more than 12 seconds to answer invoice creates, the request was aborted while Wafeq still
+ * saved the invoice, and the invoice was left needing reconciliation.
+ */
+export const READ_TIMEOUT_MS = 20_000;
+export const WRITE_TIMEOUT_MS = 60_000;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
 
@@ -70,6 +76,14 @@ export interface WafeqClientLike {
   getInvoice(id: string): Promise<WafeqInvoiceResult>;
   reportInvoice(id: string, idempotencyKey: string): Promise<WafeqInvoiceResult>;
   getInvoicePdf(id: string): Promise<Buffer>;
+}
+
+/** The request may have reached Wafeq and been saved there although no answer came back. */
+export function isUncertainTransportError(error: unknown): boolean {
+  return (
+    error instanceof WafeqApiError &&
+    (error.code === 'timeout' || error.code === 'network_error' || (error.status ?? 0) >= 500)
+  );
 }
 
 export class WafeqApiError extends Error {
@@ -504,7 +518,10 @@ export class WafeqClient implements WafeqClientLike {
     maxBytes = MAX_JSON_BYTES,
   ): Promise<Response> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      method === 'GET' ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS,
+    );
     try {
       const response = await this.fetchImpl(`${BASE_URL}${path}`, {
         method,

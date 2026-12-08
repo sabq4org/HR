@@ -672,14 +672,20 @@ export function FinancePage({ embedded = false }: { embedded?: boolean } = {}) {
       setBusy('');
     }
   };
-  const invoiceSync = async (invoice: FinanceInvoice, action: 'sync' | 'refresh') => {
+  const invoiceSync = async (
+    invoice: FinanceInvoice,
+    action: 'sync' | 'refresh',
+    confirmDuplicateOf?: string,
+  ) => {
     const path = `/finance/invoices/${invoice.id}/${action}`;
     setBusy(`invoice:${invoice.id}`);
     try {
       const result = await mutate<{ invoice: FinanceInvoice }>(
         path,
         'POST',
-        action === 'sync' ? { version: invoice.version } : {},
+        action === 'sync'
+          ? { version: invoice.version, ...(confirmDuplicateOf ? { confirmDuplicateOf } : {}) }
+          : {},
       );
       setOverview((o) =>
         o
@@ -687,6 +693,22 @@ export function FinancePage({ embedded = false }: { embedded?: boolean } = {}) {
           : o,
       );
     } catch (e) {
+      const twin =
+        (e as { code?: string; payload?: { duplicateOf?: { number?: unknown } } }).code ===
+        'POSSIBLE_DUPLICATE_INVOICE'
+          ? (e as { payload?: { duplicateOf?: { number?: unknown } } }).payload?.duplicateOf?.number
+          : undefined;
+      if (
+        typeof twin === 'string' &&
+        !confirmDuplicateOf &&
+        window.confirm(
+          `${errorText(e)}\n\nهل ${invoice.number} فاتورة مستقلة عن ${twin} وتريد إرسالها إلى وافق؟`,
+        )
+      ) {
+        setBusy('');
+        await invoiceSync(invoice, action, twin);
+        return;
+      }
       setLoadError(errorText(e));
       await load();
     } finally {
