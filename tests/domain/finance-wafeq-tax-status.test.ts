@@ -29,6 +29,7 @@ function fakeWafeqHttp() {
     gets: [] as string[],
   };
   let loseNextReportReply = false;
+  let loseNextCreateReply = false;
   let downloadPdf: (number: string) => Buffer = () =>
     Buffer.from('%PDF-1.7 synthetic official copy');
   let readTaxAuthority: unknown;
@@ -63,6 +64,11 @@ function fakeWafeqHttp() {
       const body = JSON.parse(String(init.body)) as { external_id: string; invoice_number: string };
       const id = `inv_synthetic_${invoices.size + 1}`;
       invoices.set(id, { externalId: body.external_id, number: body.invoice_number });
+      if (loseNextCreateReply) {
+        // Saved in Wafeq, but the answer never arrives (2026-12-08).
+        loseNextCreateReply = false;
+        throw new TypeError('socket hang up');
+      }
       return json(
         {
           ...fixture('invoice-retrieve-reported'),
@@ -113,6 +119,8 @@ function fakeWafeqHttp() {
     fetchImpl,
     stats,
     loseNextReportReply: () => (loseNextReportReply = true),
+    loseNextCreateReply: () => (loseNextCreateReply = true),
+    invoiceCount: () => invoices.size,
     setReadTaxAuthority: (value: unknown) => (readTaxAuthority = value),
     setDownloadPdf: (make: (number: string) => Buffer) => (downloadPdf = make),
   };
@@ -120,6 +128,7 @@ function fakeWafeqHttp() {
 
 type Invoice = {
   id: string;
+  number: string;
   version: number;
   status: string;
   zatcaStatus: string;
@@ -220,11 +229,12 @@ async function harness() {
       })
     ).body.invoice;
   };
-  const sync = (invoice: Invoice) =>
+  const sync = (invoice: Invoice, confirmDuplicateOf?: string) =>
     call<{ invoice: Invoice; qrNotice?: { code: string } }>(
       `/api/finance/invoices/${invoice.id}/sync`,
       {
         version: invoice.version,
+        ...(confirmDuplicateOf ? { confirmDuplicateOf } : {}),
       },
     );
   const refresh = (invoice: Invoice) =>
@@ -384,7 +394,7 @@ test('refresh never regresses a cleared invoice when the read has no verdict, an
 
     const second = await h.issueInvoice();
     h.wafeq.loseNextReportReply();
-    const lostSecond = await h.sync(second);
+    const lostSecond = await h.sync(second, cleared.number);
     const stuck = (lostSecond.body as unknown as { invoice: Invoice }).invoice;
     h.wafeq.setReadTaxAuthority({ status: 'FAILED', metadata: { errors: [{ code: 'x' }] } });
     const rejected = await h.refresh(stuck);
@@ -482,6 +492,76 @@ test('a QR that does not match the invoice is refused and nothing is stored', as
       (await h.events(invoice.id)).some((e) => e.action === 'official_qr_stored'),
       false,
     );
+  } finally {
+    await h.close();
+  }
+});
+
+test('a create saved in Wafeq whose answer is lost is found again at once: one invoice, cleared', async () => {
+  const h = await harness();
+  try {
+    const invoice = await h.issueInvoice();
+    h.wafeq.loseNextCreateReply();
+    const synced = await h.sync(invoice);
+    assert.equal(synced.status, 200);
+    assert.equal(synced.body.invoice.status, 'cleared');
+    assert.equal(h.wafeq.invoiceCount(), 1);
+    assert.equal(h.wafeq.stats.posts.filter((p) => p === 'invoices/').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost report answer is recorded in the audit trail with its stage and Wafeq code', async () => {
+  const h = await harness();
+  try {
+    const invoice = await h.issueInvoice();
+    h.wafeq.loseNextReportReply();
+    const lost = await h.sync(invoice);
+    assert.equal(lost.status, 503);
+    const stuck = (lost.body as unknown as { invoice: Invoice & { syncMessage?: string } }).invoice;
+    assert.match(stuck.syncMessage ?? '', /network_error/);
+    assert.match(stuck.syncMessage ?? '', /لا تنشئ مستندًا بديلًا/);
+    const failed = (await h.events(invoice.id)).filter((e) => e.details_json.includes('stage'));
+    assert.equal(failed.length, 1);
+    assert.deepEqual(JSON.parse(failed[0].details_json), {
+      stage: 'report',
+      wafeqError: 'network_error',
+    });
+  } finally {
+    await h.close();
+  }
+});
+
+test('a second invoice for the same customer and total is not sent until the owner confirms it', async () => {
+  const h = await harness();
+  try {
+    const first = await h.issueInvoice();
+    h.wafeq.loseNextReportReply();
+    assert.equal((await h.sync(first)).status, 503);
+    const firstNumber = (
+      await h.db.read<{ number: string }>('SELECT number FROM finance_invoices WHERE id=?', [
+        first.id,
+      ])
+    )[0].number;
+
+    const second = await h.issueInvoice();
+    const postsBefore = h.wafeq.stats.posts.length;
+    const blocked = await h.sync(second);
+    assert.equal(blocked.status, 409);
+    const body = blocked.body as unknown as {
+      error: { code: string };
+      duplicateOf: { number: string };
+    };
+    assert.equal(body.error.code, 'POSSIBLE_DUPLICATE_INVOICE');
+    assert.equal(body.duplicateOf.number, firstNumber);
+    assert.equal(h.wafeq.stats.posts.length, postsBefore, 'nothing was sent to Wafeq');
+    assert.equal(await h.operationState(second.id), undefined);
+
+    assert.equal((await h.sync(second, 'HR-INV-999999')).status, 409);
+    const confirmed = await h.sync(second, firstNumber);
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.body.invoice.status, 'cleared');
   } finally {
     await h.close();
   }

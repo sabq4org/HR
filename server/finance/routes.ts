@@ -39,6 +39,7 @@ import { fault } from '../administration/validation.js';
 import {
   WafeqApiError,
   WafeqClient,
+  isUncertainTransportError,
   type WafeqClientLike as WafeqProvider,
   type WafeqContact,
   type WafeqInvoiceResult,
@@ -591,7 +592,12 @@ async function reserveOperation(
 }
 function providerFailure(error: unknown) {
   const safeCode = error instanceof WafeqApiError ? error.code : 'provider_unavailable';
-  return { syncMessage: `تعذر إكمال المزامنة (${safeCode}).` };
+  if (isUncertainTransportError(error))
+    return {
+      safeCode,
+      syncMessage: `لم يصل رد وافق (${safeCode})، وقد يكون الطلب وصلها. لا تنشئ مستندًا بديلًا؛ أعد المحاولة من هنا، فالنظام يبحث عنه في وافق أولًا.`,
+    };
+  return { safeCode, syncMessage: `تعذر إكمال المزامنة (${safeCode}).` };
 }
 async function setCustomerSync(
   db: AsyncDb,
@@ -784,6 +790,7 @@ async function updateInvoiceSnapshot(
   current: FinanceInvoice,
   changes: Partial<FinanceInvoice>,
   providerId?: string,
+  auditDetails: Record<string, string> = {},
 ) {
   const next = {
     ...current,
@@ -811,9 +818,32 @@ async function updateInvoiceSnapshot(
       '' + next.id,
       'provider_status_updated',
       next.version,
+      auditDetails,
     );
   });
   return next;
+}
+/**
+ * Another invoice of the same customer with the same total that has already gone to Wafeq (or
+ * started to), if any. Drafts and cancelled invoices never left the system and do not count.
+ */
+async function sentTwinInvoice(
+  db: AsyncDb,
+  ownerId: string,
+  customerId: string,
+  invoice: FinanceInvoice,
+): Promise<{ id: string; number: string } | null> {
+  const rows = await db.read<{ id: string }>(
+    'SELECT i.id FROM finance_invoices i JOIN finance_quotes q ON q.owner_id=i.owner_id AND q.id=i.quote_id WHERE i.owner_id=? AND q.customer_id=? AND i.id<>?',
+    [ownerId, customerId, invoice.id],
+  );
+  for (const row of rows) {
+    const other = await readInvoice(db, ownerId, row.id);
+    if (other.status === 'draft' || other.status === 'cancelled' || other.status === 'rejected')
+      continue;
+    if (other.totalHalalas === invoice.totalHalalas) return { id: other.id, number: other.number };
+  }
+  return null;
 }
 const invoiceCancelled = () =>
   fault(409, 'INVOICE_CANCELLED', 'الفاتورة ملغاة ولا يمكن إصدارها أو إرسالها.');
@@ -2144,6 +2174,23 @@ export function registerFinance(
         'ZERO_TAX_INVOICE_UNSUPPORTED',
         'إصدار الفواتير ذات الضريبة الصفرية غير مدعوم حاليًا؛ لم يُرسل أي طلب إلى وافق.',
       );
+    // A second invoice for the same customer and total, sent while the first one is still in
+    // Wafeq, is the usual sign of a re-issued document (2026-12-08: HR-INV-000007 repeated
+    // HR-INV-000006 after a timeout). Until Wafeq has confirmed this invoice (first send, or a
+    // retry after an uncertain create), sending stops until the finance owner confirms it.
+    if (!invoice.wafeqId) {
+      const twin = await sentTwinInvoice(db, actor.id, quoteSnapshot.customerId, invoice);
+      if (twin && body.confirmDuplicateOf !== twin.number) {
+        res.status(409).json({
+          error: {
+            code: 'POSSIBLE_DUPLICATE_INVOICE',
+            message: `أُرسلت إلى وافق الفاتورة ${twin.number} للعميل نفسه وبالمبلغ نفسه. إن كانت هذه فاتورة مستقلة فأكّد الإرسال، وإلا فأكمل ${twin.number} ولا ترسل هذه.`,
+          },
+          duplicateOf: twin,
+        });
+        return;
+      }
+    }
     const client = await storedClient(db, actor.id, clientFactory);
     const operation = await reserveOperation(db, actor.id, 'invoice', id, async (tx) => {
       if ((await readInvoice(tx, actor.id, id)).status === 'cancelled') throw invoiceCancelled();
@@ -2156,16 +2203,35 @@ export function registerFinance(
       qrCode: null,
       syncMessage: undefined,
     });
-    const failSync = async (error: unknown, snapshot: FinanceInvoice) => {
+    const failSync = async (
+      error: unknown,
+      snapshot: FinanceInvoice,
+      stage: 'create' | 'report',
+    ) => {
       const safe = providerFailure(error);
-      const updated = await updateInvoiceSnapshot(db, actor, snapshot, {
-        status: 'reconciliation_required',
-        zatcaStatus: 'unknown',
-        canDownload: false,
-        qrCode: null,
-        canDownloadXml: false,
-        syncMessage: safe.syncMessage,
-      });
+      // The stage and Wafeq's error code go to the audit trail in plain text, so a stuck invoice
+      // can be diagnosed without decrypting its snapshot. Neither carries customer data.
+      const updated = await updateInvoiceSnapshot(
+        db,
+        actor,
+        snapshot,
+        {
+          status: 'reconciliation_required',
+          zatcaStatus: 'unknown',
+          canDownload: false,
+          qrCode: null,
+          canDownloadXml: false,
+          syncMessage: safe.syncMessage,
+        },
+        undefined,
+        {
+          stage,
+          wafeqError: safe.safeCode,
+          ...(error instanceof WafeqApiError && error.status !== null
+            ? { httpStatus: String(error.status) }
+            : {}),
+        },
+      );
       await db.execute(
         "UPDATE finance_provider_operations SET state='reconciliation_required',lease_until=NULL,updated_at=? WHERE owner_id=? AND id=?",
         [now(), actor.id, operation.id],
@@ -2181,20 +2247,30 @@ export function registerFinance(
     let created;
     try {
       const found = await client.findInvoiceByExternalId(id);
-      created =
-        found ??
-        (await client.createInvoice(
-          current,
-          {
-            revenueAccountId: settings.revenue_account_id,
-            standardTaxRateId: settings.standard_tax_rate_id,
-            zeroTaxRateId: settings.zero_tax_rate_id,
-          },
-          customerRow.wafeq_id,
-          operation.idempotency_key,
-        ));
+      if (found) created = found;
+      else {
+        try {
+          created = await client.createInvoice(
+            current,
+            {
+              revenueAccountId: settings.revenue_account_id,
+              standardTaxRateId: settings.standard_tax_rate_id,
+              zeroTaxRateId: settings.zero_tax_rate_id,
+            },
+            customerRow.wafeq_id,
+            operation.idempotency_key,
+          );
+        } catch (createError) {
+          // The create may have been saved although its answer was lost: look it up once more
+          // by our own id before calling the attempt uncertain.
+          if (!isUncertainTransportError(createError)) throw createError;
+          const recovered = await client.findInvoiceByExternalId(id).catch(() => null);
+          if (!recovered) throw createError;
+          created = recovered;
+        }
+      }
     } catch (error) {
-      await failSync(error, current);
+      await failSync(error, current, 'create');
       return;
     }
     current = await updateInvoiceSnapshot(
@@ -2208,7 +2284,7 @@ export function registerFinance(
     try {
       reported = await client.reportInvoice(created.id, operation.report_idempotency_key);
     } catch (error) {
-      await failSync(error, current);
+      await failSync(error, current, 'report');
       return;
     }
     const mapped = mappedInvoiceStatus(reported.status);
