@@ -625,3 +625,71 @@ test("a rejected report keeps Wafeq's code and the retry asks again with a fresh
     await h.close();
   }
 });
+
+test('confirm-reported clears a reconciliation_required invoice only on the official QR in Wafeq’s PDF', async () => {
+  const h = await harness();
+  try {
+    const invoice = await h.issueInvoice();
+    h.wafeq.loseNextReportReply();
+    const lost = await h.sync(invoice);
+    const stuck = (lost.body as unknown as { invoice: Invoice }).invoice;
+    assert.equal(stuck.status, 'reconciliation_required');
+    const confirm = (target: Invoice) =>
+      h.call<{ invoice: Invoice; error?: { code: string } }>(
+        `/api/finance/invoices/${target.id}/confirm-reported`,
+        { version: target.version },
+      );
+
+    // No embedded QR: refused, nothing changes.
+    const refused = await confirm(stuck);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error?.code, 'OFFICIAL_QR_NOT_VERIFIED');
+    assert.equal(await h.operationState(invoice.id), 'reconciliation_required');
+
+    // A QR for another total: refused too.
+    h.wafeq.setDownloadPdf(officialPdf(officialQr({ total: '3449.00' })));
+    assert.equal((await confirm(stuck)).status, 409);
+
+    const posts = h.wafeq.stats.posts.length;
+    h.wafeq.setDownloadPdf(officialPdf());
+    const confirmed = await confirm(stuck);
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.body.invoice.status, 'cleared');
+    assert.equal(confirmed.body.invoice.zatcaStatus, 'cleared');
+    assert.equal(confirmed.body.invoice.canDownload, true);
+    assert.equal(confirmed.body.invoice.qrCode, officialQr());
+    assert.equal(h.wafeq.stats.posts.length, posts, 'confirmation never POSTs to Wafeq');
+    assert.equal(await h.operationState(invoice.id), 'complete');
+    const cleared = (await h.events(invoice.id)).filter(
+      (e) => e.action === 'tax_authority_cleared',
+    );
+    assert.equal(cleared.length, 1);
+    assert.deepEqual(JSON.parse(cleared[0].details_json), {
+      from: 'reconciliation_required',
+      to: 'cleared',
+      source: 'owner_confirmation',
+      evidence: 'wafeq_pdf_embedded_zatca_xml',
+    });
+
+    // Repeating it changes nothing.
+    const again = await confirm(confirmed.body.invoice);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.invoice.version, confirmed.body.invoice.version);
+  } finally {
+    await h.close();
+  }
+});
+
+test('confirm-reported refuses an invoice that is not waiting for reconciliation', async () => {
+  const h = await harness();
+  try {
+    const invoice = await h.issueInvoice();
+    const response = await h.call<{ error?: { code: string } }>(
+      `/api/finance/invoices/${invoice.id}/confirm-reported`,
+      { version: invoice.version },
+    );
+    assert.equal(response.status, 409);
+  } finally {
+    await h.close();
+  }
+});
