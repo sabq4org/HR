@@ -30,6 +30,7 @@ function fakeWafeqHttp() {
   };
   let loseNextReportReply = false;
   let loseNextCreateReply = false;
+  let rejectNextReport = false;
   let downloadPdf: (number: string) => Buffer = () =>
     Buffer.from('%PDF-1.7 synthetic official copy');
   let readTaxAuthority: unknown;
@@ -84,7 +85,15 @@ function fakeWafeqHttp() {
       const key = new Headers(init.headers).get('x-wafeq-idempotency-key') ?? '';
       if (reportReplay.has(key)) {
         stats.reportsReplayed++;
-        return json(reportReplay.get(key), 200, { 'x-wafeq-idempotent-replayed': 'true' });
+        const stored = reportReplay.get(key) as { errors?: unknown };
+        return json(stored, stored.errors ? 400 : 200, { 'x-wafeq-idempotent-replayed': 'true' });
+      }
+      if (rejectNextReport) {
+        // Stored against the key and replayed for it, like any other answer.
+        rejectNextReport = false;
+        const rejection = { errors: [{ code: 'invoice_locked', detail: 'synthetic' }] };
+        reportReplay.set(key, rejection);
+        return json(rejection, 400);
       }
       stats.reportsProcessed++;
       const { _source: _ignored, ...reply } = fixture('report-reported');
@@ -120,6 +129,7 @@ function fakeWafeqHttp() {
     stats,
     loseNextReportReply: () => (loseNextReportReply = true),
     loseNextCreateReply: () => (loseNextCreateReply = true),
+    rejectNextReport: () => (rejectNextReport = true),
     invoiceCount: () => invoices.size,
     setReadTaxAuthority: (value: unknown) => (readTaxAuthority = value),
     setDownloadPdf: (make: (number: string) => Buffer) => (downloadPdf = make),
@@ -584,6 +594,33 @@ test('a twin whose send is reserved still counts while its snapshot says draft',
       'POSSIBLE_DUPLICATE_INVOICE',
     );
     assert.equal(await h.operationState(second.id), undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a rejected report keeps Wafeq's code and the retry asks again with a fresh key", async () => {
+  const h = await harness();
+  try {
+    const invoice = await h.issueInvoice();
+    h.wafeq.rejectNextReport();
+    const rejected = await h.sync(invoice);
+    assert.equal(rejected.status, 503);
+    const stuck = (rejected.body as unknown as { invoice: Invoice & { syncMessage?: string } })
+      .invoice;
+    assert.match(stuck.syncMessage ?? '', /invoice_locked/);
+    const failed = (await h.events(invoice.id)).filter((e) => e.details_json.includes('stage'));
+    assert.deepEqual(JSON.parse(failed[0].details_json), {
+      stage: 'report',
+      wafeqError: 'invoice_locked',
+      httpStatus: '400',
+    });
+
+    const retried = await h.sync(stuck);
+    assert.equal(retried.status, 200);
+    assert.equal(retried.body.invoice.status, 'cleared');
+    assert.equal(h.wafeq.stats.reportsReplayed, 0, 'the stored rejection was not replayed');
+    assert.equal(h.wafeq.invoiceCount(), 1);
   } finally {
     await h.close();
   }

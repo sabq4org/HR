@@ -590,8 +590,13 @@ export class WafeqClient implements WafeqClientLike {
   private errorCode(bytes: Uint8Array, status: number): string {
     try {
       const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      // Wafeq also answers {"errors": [{"code": "...", "detail": "..."}]}: keep the first code.
+      const listed =
+        isObject(value) && Array.isArray(value.errors) && isObject(value.errors[0])
+          ? string(value.errors[0].code)
+          : undefined;
       const nestedCode =
-        isObject(value) && isObject(value.error) ? string(value.error.code) : undefined;
+        (isObject(value) && isObject(value.error) ? string(value.error.code) : undefined) ?? listed;
       const code = nestedCode ?? (isObject(value) ? string(value.code) : undefined);
       if (code && /^[a-z][a-z0-9_]{0,63}$/i.test(code) && !code.includes(this.apiKey)) return code;
       // Field validation errors name the rejected fields ({"email": ["Enter a valid email

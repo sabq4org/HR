@@ -2296,6 +2296,22 @@ export function registerFinance(
     try {
       reported = await client.reportInvoice(created.id, operation.report_idempotency_key);
     } catch (error) {
+      // A definite rejection of the report (4xx other than 408/409/425/429) sent nothing to the
+      // tax authority. Wafeq replays a stored answer for a reused key, so the next attempt asks
+      // with a fresh key and sees the invoice's current state (2026-12-09: HR-INV-000007 was
+      // reported from Wafeq after its outage, yet every retry here got the same 400). Reporting
+      // never creates a document, so a new key cannot duplicate the invoice.
+      if (
+        error instanceof WafeqApiError &&
+        error.status !== null &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        ![408, 409, 425, 429].includes(error.status)
+      )
+        await db.execute(
+          'UPDATE finance_provider_operations SET report_idempotency_key=?,updated_at=? WHERE owner_id=? AND id=?',
+          [newId(), now(), actor.id, operation.id],
+        );
       await failSync(error, current, 'report');
       return;
     }
