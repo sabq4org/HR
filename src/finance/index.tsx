@@ -715,6 +715,32 @@ export function FinancePage({ embedded = false }: { embedded?: boolean } = {}) {
       setBusy('');
     }
   };
+  const confirmReported = async (invoice: FinanceInvoice) => {
+    if (
+      !window.confirm(
+        `هل تُظهر وافق أن ${invoice.number} «تم التبليغ» للهيئة؟ سيتحقق النظام من رمز الهيئة في ملف وافق الرسمي قبل قبول التأكيد، ويُسجَّل التأكيد باسمك في سجل التدقيق.`,
+      )
+    )
+      return;
+    setBusy(`invoice:${invoice.id}`);
+    try {
+      const result = await mutate<{ invoice: FinanceInvoice }>(
+        `/finance/invoices/${invoice.id}/confirm-reported`,
+        'POST',
+        { version: invoice.version },
+      );
+      setOverview((o) =>
+        o
+          ? { ...o, invoices: o.invoices.map((x) => (x.id === invoice.id ? result.invoice : x)) }
+          : o,
+      );
+    } catch (e) {
+      setLoadError(errorText(e));
+      await load();
+    } finally {
+      setBusy('');
+    }
+  };
   const download = async (invoice: FinanceInvoice) => {
     setBusy(`pdf:${invoice.id}`);
     try {
@@ -1178,6 +1204,15 @@ export function FinancePage({ embedded = false }: { embedded?: boolean } = {}) {
                                     onClick={() => void invoiceSync(i, 'refresh')}
                                   >
                                     تحديث حالة التحقق
+                                  </button>
+                                )}
+                                {i.wafeqId && i.status === 'reconciliation_required' && (
+                                  <button
+                                    className="text-button"
+                                    disabled={busy === `invoice:${i.id}`}
+                                    onClick={() => void confirmReported(i)}
+                                  >
+                                    وافق تُظهر «تم التبليغ»
                                   </button>
                                 )}
                               </>

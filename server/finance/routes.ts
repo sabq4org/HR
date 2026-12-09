@@ -2344,6 +2344,83 @@ export function registerFinance(
     const filled = await backfillOfficialQr(db, actor, updated, client);
     res.json({ invoice: filled.invoice, ...qrNoticeBody(filled.qrNotice) });
   });
+  // Wafeq refuses to report an invoice again once it is reported (2026-12-09: HR-INV-000007 was
+  // reported from Wafeq after its outage; every report here then answered 400 `invalid`), and its
+  // invoice read carries no tax verdict. The finance owner confirms what Wafeq shows, and the
+  // confirmation is accepted only when Wafeq's official PDF embeds the signed ZATCA XML whose QR
+  // matches this invoice's number, seller VAT number, total and VAT. Nothing is sent to Wafeq.
+  registerRoute(app, 'post', '/api/finance/invoices/:id/confirm-reported', async (req, res) => {
+    const actor = await auth(req);
+    requireFinance(actor, access);
+    const id = routeId(req.params.id),
+      body = requireRecord(req.body),
+      expectedVersion = versionValue(body.version);
+    if (!req.get('idempotency-key')?.trim())
+      throw fault(400, 'IDEMPOTENCY_KEY_REQUIRED', 'أرسل مفتاح منع تكرار صالحًا.');
+    const invoice = await readInvoice(db, actor.id, id);
+    if (invoice.status === 'cleared') {
+      res.json({ invoice });
+      return;
+    }
+    if (invoice.status !== 'reconciliation_required' || !invoice.wafeqId)
+      throw fault(
+        409,
+        'CONFIRMATION_NOT_APPLICABLE',
+        'التأكيد اليدوي متاح فقط لفاتورة موجودة في وافق وتحتاج إلى مطابقة.',
+      );
+    if (invoice.version !== expectedVersion)
+      throw fault(409, 'VERSION_CONFLICT', 'تغيرت الفاتورة؛ حدّث الصفحة ثم أعد المحاولة.');
+    const client = await storedClient(db, actor.id, clientFactory);
+    let qr: string, pdf: Buffer;
+    try {
+      const remote = await client.getInvoice(invoice.wafeqId);
+      if (remote.number && remote.number !== invoice.number)
+        throw new ZatcaQrError('invoice_number_mismatch');
+      pdf = await client.getInvoicePdf(invoice.wafeqId);
+      qr = officialQrFromPdf(pdf, invoice).qr;
+    } catch (error) {
+      const code =
+        error instanceof ZatcaQrError
+          ? error.code
+          : error instanceof WafeqApiError
+            ? error.code
+            : 'official_pdf_unavailable';
+      throw fault(
+        409,
+        'OFFICIAL_QR_NOT_VERIFIED',
+        `لم يُقبل التأكيد: ملف وافق الرسمي لا يحمل رمز الهيئة المطابق لهذه الفاتورة (${code}). تحقق أن وافق تُظهر «تم التبليغ» ثم أعد المحاولة.`,
+      );
+    }
+    await db.execute(
+      "INSERT INTO finance_private_artifacts(owner_id,invoice_id,artifact_type,content_ciphertext,created_at) VALUES(?,?,'pdf',?,?) ON CONFLICT(owner_id,invoice_id,artifact_type) DO UPDATE SET content_ciphertext=excluded.content_ciphertext,created_at=excluded.created_at",
+      [
+        actor.id,
+        invoice.id,
+        encryptSensitive(pdf.toString('base64'), `finance:artifact:${invoice.id}:pdf`),
+        now(),
+      ],
+    );
+    const updated = await updateInvoiceSnapshot(db, actor, invoice, {
+      status: 'cleared',
+      zatcaStatus: 'cleared',
+      canDownload: true,
+      qrCode: qr,
+      taxAuthorityStatus: 'REPORTED',
+      syncMessage: undefined,
+    });
+    await audited(db, actor, 'finance_invoice', id, 'tax_authority_cleared', updated.version, {
+      from: invoice.status,
+      to: 'cleared',
+      source: 'owner_confirmation',
+      evidence: 'wafeq_pdf_embedded_zatca_xml',
+    });
+    await db.execute(
+      "UPDATE finance_provider_operations SET state='complete',provider_id=?,lease_until=NULL,updated_at=? WHERE owner_id=? AND resource_type='invoice' AND resource_id=? AND state='reconciliation_required'",
+      [invoice.wafeqId, now(), actor.id, id],
+    );
+    await autoPostInvoice(db, actor, updated);
+    res.json({ invoice: updated });
+  });
   registerRoute(app, 'post', '/api/finance/invoices/:id/refresh', async (req, res) => {
     const actor = await auth(req);
     requireFinance(actor, access);
